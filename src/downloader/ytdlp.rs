@@ -78,6 +78,9 @@ impl YtDlp {
                 "youtubepot-bgutilhttp:base_url={pot}"
             ));
         }
+        if matches!(url.platform, Platform::YouTube) {
+            cmd.arg("--remote-components").arg("ejs:github");
+        }
         if matches!(url.platform, Platform::Reddit) {
             cmd.arg("--impersonate").arg("chrome");
         }

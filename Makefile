@@ -12,9 +12,9 @@ build:
 	docker compose up -d
 	docker compose logs -f
 
-# Restart the container (it reads .env and cookies again), follow the logs.
+# Recreate the container (it reads .env and cookies again), follow the logs.
 restart:
-	docker compose restart rs-dl-bot
+	docker compose up -d --force-recreate rs-dl-bot
 	docker compose logs -f
 
 # Follow bot logs.
@@ -23,7 +23,7 @@ logs:
 
 # Update yt-dlp, gallery-dl, pot-provider, and curl_cffi inside the running container.
 update-tools:
-	docker compose exec rs-dl-bot pip3 install --break-system-packages --no-cache-dir -U yt-dlp gallery-dl bgutil-ytdlp-pot-provider curl_cffi
+	docker compose exec rs-dl-bot pip3 install --break-system-packages --no-cache-dir -U "yt-dlp[default]" gallery-dl bgutil-ytdlp-pot-provider curl_cffi
 
 u: update
 b: build

@@ -20,7 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 \
         python3-pip \
     && pip3 install --break-system-packages --no-cache-dir \
-        yt-dlp \
+        "yt-dlp[default]" \
         gallery-dl \
         bgutil-ytdlp-pot-provider \
         curl_cffi \

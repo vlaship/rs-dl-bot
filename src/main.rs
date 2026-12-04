@@ -52,7 +52,7 @@ async fn main() -> anyhow::Result<()> {
                         "--break-system-packages",
                         "--no-cache-dir",
                         "-U",
-                        "yt-dlp",
+                        "yt-dlp[default]",
                         "gallery-dl",
                         "bgutil-ytdlp-pot-provider",
                     ])
