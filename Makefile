@@ -1,0 +1,32 @@
+.PHONY: update build restart logs update-tools u b r l t
+
+# Take the new image from CI, start it, follow the logs.
+update:
+	docker compose pull
+	docker compose up -d
+	docker compose logs -f
+
+# Build the local image, start it, follow the logs.
+build:
+	docker compose build
+	docker compose up -d
+	docker compose logs -f
+
+# Restart the container (it reads .env and cookies again), follow the logs.
+restart:
+	docker compose restart rs-dl-bot
+	docker compose logs -f
+
+# Follow bot logs.
+logs:
+	docker compose logs -f rs-dl-bot
+
+# Update yt-dlp, gallery-dl, pot-provider, and curl_cffi inside the running container.
+update-tools:
+	docker compose exec rs-dl-bot pip3 install --break-system-packages --no-cache-dir -U yt-dlp gallery-dl bgutil-ytdlp-pot-provider curl_cffi
+
+u: update
+b: build
+r: restart
+l: logs
+t: update-tools

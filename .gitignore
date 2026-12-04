@@ -1,0 +1,12 @@
+/target
+.env
+bot.db*
+data/
+cookies/*.txt
+!cookies/.gitkeep
+.superpowers/
+.review-loop.json
+REVIEW.md
+.agents/
+AGENTS.md
+docs/PLAN.md
