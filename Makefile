@@ -1,4 +1,4 @@
-.PHONY: update build restart logs update-tools u b r l t
+.PHONY: update build restart stop logs update-tools u b r s l t
 
 # Take the new image from CI, start it, follow the logs.
 update:
@@ -17,6 +17,10 @@ restart:
 	docker compose up -d --force-recreate rs-dl-bot
 	docker compose logs -f
 
+# Stop and remove containers.
+stop:
+	docker compose down
+
 # Follow bot logs.
 logs:
 	docker compose logs -f rs-dl-bot
@@ -28,5 +32,6 @@ update-tools:
 u: update
 b: build
 r: restart
+s: stop
 l: logs
 t: update-tools

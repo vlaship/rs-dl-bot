@@ -1,5 +1,8 @@
+name: rs-dl-bot
+
 services:
   telegram-bot-api:
+    container_name: rs-dl-bot-telegram-api
     image: aiogram/telegram-bot-api:latest
     environment:
       TELEGRAM_API_ID: ${TELEGRAM_API_ID}
@@ -10,6 +13,7 @@ services:
     restart: unless-stopped
 
   rs-dl-bot:
+    container_name: rs-dl-bot
     image: ${RS_DL_BOT_IMAGE:-rs-dl-bot:local}
     build: .
     depends_on:
@@ -28,6 +32,7 @@ services:
 
   # Optional YouTube PO-token sidecar (enable with: --profile pot)
   bgutil-pot-provider:
+    container_name: rs-dl-bot-pot-provider
     profiles: ["pot"]
     image: brainicism/bgutil-ytdlp-pot-provider:latest
     restart: unless-stopped
