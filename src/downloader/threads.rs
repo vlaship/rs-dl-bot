@@ -106,7 +106,7 @@ fn extract_media_from_item(item: &Value) -> Option<ThreadsMedia> {
     None
 }
 
-fn extract_media_from_post(post: &Value) -> Vec<ThreadsMedia> {
+fn extract_media_from_post_depth(post: &Value, depth: u8) -> Vec<ThreadsMedia> {
     if let Some(carousel) = post.get("carousel_media").and_then(|v| v.as_array()) {
         if !carousel.is_empty() {
             let items: Vec<ThreadsMedia> = carousel
@@ -118,7 +118,34 @@ fn extract_media_from_post(post: &Value) -> Vec<ThreadsMedia> {
             }
         }
     }
-    extract_media_from_item(post).into_iter().collect()
+    let direct: Vec<ThreadsMedia> = extract_media_from_item(post).into_iter().collect();
+    if !direct.is_empty() || depth >= 2 {
+        return direct;
+    }
+
+    if let Some(tpai) = post.get("text_post_app_info") {
+        let share = tpai.get("share_info");
+        let nested_candidates = [
+            tpai.get("linked_inline_media"),
+            share.and_then(|s| s.get("reposted_post")),
+            share.and_then(|s| s.get("quoted_post")),
+            share.and_then(|s| s.get("quoted_attachment_post")),
+        ];
+        for candidate in nested_candidates.into_iter().flatten() {
+            if candidate.is_object() {
+                let media = extract_media_from_post_depth(candidate, depth + 1);
+                if !media.is_empty() {
+                    return media;
+                }
+            }
+        }
+    }
+
+    Vec::new()
+}
+
+fn extract_media_from_post(post: &Value) -> Vec<ThreadsMedia> {
+    extract_media_from_post_depth(post, 0)
 }
 
 fn find_posts_recursive<'a>(
@@ -141,6 +168,13 @@ fn find_posts_recursive<'a>(
                     }
                 }
             }
+            if let Some(media) = map
+                .get("data")
+                .and_then(|d| d.get("media"))
+                .filter(|m| m.is_object())
+            {
+                thread_items_posts.push(media);
+            }
             for child in map.values() {
                 find_posts_recursive(child, shortcode, exact_matches, thread_items_posts);
             }
@@ -158,6 +192,51 @@ fn unescape_html_url(raw: &str) -> String {
     raw.replace("&amp;", "&")
 }
 
+fn unescape_html_entities(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        if let Some(semi) = after_amp.find(';') {
+            let entity = &after_amp[..semi];
+            let decoded_char = if let Some(hex) = entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+            {
+                u32::from_str_radix(hex, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+            } else if let Some(dec) = entity.strip_prefix('#') {
+                dec.parse::<u32>().ok().and_then(char::from_u32)
+            } else {
+                match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some('\u{00A0}'),
+                    _ => None,
+                }
+            };
+            if let Some(ch) = decoded_char {
+                out.push(ch);
+                rest = &after_amp[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_non_media_og_image(url: &str) -> bool {
+    url.contains("static.cdninstagram.com") || url.contains("/t51.2885-19/")
+}
+
 fn parse_og_fallback(html: &str) -> Vec<ThreadsMedia> {
     let mut video: Option<String> = None;
     let mut image: Option<String> = None;
@@ -167,10 +246,7 @@ fn parse_og_fallback(html: &str) -> Vec<ThreadsMedia> {
         let content = unescape_html_url(&cap[2]);
         if prop.starts_with("og:video") && video.is_none() {
             video = Some(content);
-        } else if prop == "og:image"
-            && image.is_none()
-            && !content.contains("static.cdninstagram.com")
-        {
+        } else if prop == "og:image" && image.is_none() && !is_non_media_og_image(&content) {
             image = Some(content);
         }
     }
@@ -180,10 +256,7 @@ fn parse_og_fallback(html: &str) -> Vec<ThreadsMedia> {
         let prop = cap[2].to_ascii_lowercase();
         if prop.starts_with("og:video") && video.is_none() {
             video = Some(content);
-        } else if prop == "og:image"
-            && image.is_none()
-            && !content.contains("static.cdninstagram.com")
-        {
+        } else if prop == "og:image" && image.is_none() && !is_non_media_og_image(&content) {
             image = Some(content);
         }
     }
@@ -217,7 +290,7 @@ fn parse_og_description(html: &str) -> Option<String> {
     og_desc_prop_first()
         .captures(html)
         .or_else(|| og_desc_content_first().captures(html))
-        .map(|cap| unescape_html_url(&cap[1]).trim().to_string())
+        .map(|cap| unescape_html_entities(&cap[1]).trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
@@ -539,5 +612,120 @@ mod tests {
                 "https://cdn.example/vid.mp4?a=1&b=2".to_string()
             )]
         );
+    }
+
+    #[test]
+    fn parses_linked_inline_media_video_from_sjs() {
+        let html = r#"
+        <script type="application/json" data-sjs>
+        {
+          "require": [[{
+            "__bbox": {
+              "result": {
+                "data": {
+                  "media": {
+                    "code": "Dgg5B5Jn0zN",
+                    "caption": {"text": "Cat shadow"},
+                    "image_versions2": {"candidates": []},
+                    "video_versions": null,
+                    "carousel_media": null,
+                    "text_post_app_info": {
+                      "linked_inline_media": {
+                        "code": "DgfpVVrocbM",
+                        "video_versions": [
+                          {"url": "https://cdn.example/reel_sd.mp4", "width": 360, "height": 640},
+                          {"url": "https://cdn.example/reel_hd.mp4", "width": 720, "height": 1280}
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }]]
+        }
+        </script>"#;
+
+        let parsed = parse_threads_html(html, Some("Dgg5B5Jn0zN"));
+        assert_eq!(
+            parsed.media,
+            vec![ThreadsMedia::Video(
+                "https://cdn.example/reel_hd.mp4".to_string()
+            )]
+        );
+        assert_eq!(parsed.caption.as_deref(), Some("Cat shadow"));
+    }
+
+    #[test]
+    fn parses_quoted_and_reposted_media_from_sjs() {
+        let html_quoted = r#"
+        <script type="application/json" data-sjs>
+        {
+          "post": {
+            "code": "QUOTE1",
+            "text_post_app_info": {
+              "share_info": {
+                "quoted_post": {
+                  "video_versions": [{"url": "https://cdn.example/quoted.mp4", "width": 720, "height": 1280}]
+                }
+              }
+            }
+          }
+        }
+        </script>"#;
+
+        let parsed_quoted = parse_threads_html(html_quoted, Some("QUOTE1"));
+        assert_eq!(
+            parsed_quoted.media,
+            vec![ThreadsMedia::Video(
+                "https://cdn.example/quoted.mp4".to_string()
+            )]
+        );
+
+        let html_repost = r#"
+        <script type="application/json" data-sjs>
+        {
+          "post": {
+            "code": "REPOST1",
+            "text_post_app_info": {
+              "share_info": {
+                "reposted_post": {
+                  "image_versions2": {"candidates": [{"url": "https://cdn.example/repost.jpg", "width": 1080, "height": 1080}]}
+                }
+              }
+            }
+          }
+        }
+        </script>"#;
+
+        let parsed_repost = parse_threads_html(html_repost, Some("REPOST1"));
+        assert_eq!(
+            parsed_repost.media,
+            vec![ThreadsMedia::Photo(
+                "https://cdn.example/repost.jpg".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn ignores_avatar_og_image_in_fallback() {
+        let html = r#"
+        <html><head>
+        <meta property="og:image" content="https://scontent.cdninstagram.com/v/t51.2885-19/123_n.jpg" />
+        </head></html>"#;
+
+        let parsed = parse_threads_html(html, Some("MISSING"));
+        assert!(parsed.media.is_empty());
+    }
+
+    #[test]
+    fn decodes_html_entities_in_og_description() {
+        let html = r#"
+        <html><head>
+        <meta property="og:description" content="&#x3066;&#x3063;&#x1f43e; &#064;user &amp; &quot;hi&quot;" />
+        </head></html>"#;
+
+        let desc = parse_og_description(html);
+        assert_eq!(desc.as_deref(), Some("てっ🐾 @user & \"hi\""));
     }
 }
