@@ -422,7 +422,8 @@ fn is_retryable(err: &DownloadError) -> bool {
 }
 
 impl ThreadsExtractor {
-    async fn fetch_html(&self, url: &str, ua: &str) -> Result<String, DownloadError> {
+    /// Fetch HTML and return `(final_url, body)` after redirects.
+    async fn fetch_html(&self, url: &str, ua: &str) -> Result<(String, String), DownloadError> {
         let resp = self
             .http
             .get(url)
@@ -435,9 +436,27 @@ impl ThreadsExtractor {
             .map_err(|e| DownloadError::Other(e.to_string()))?
             .error_for_status()
             .map_err(|e| DownloadError::Other(e.to_string()))?;
-        resp.text()
+        let final_url = resp.url().to_string();
+        let body = resp
+            .text()
             .await
-            .map_err(|e| DownloadError::Other(e.to_string()))
+            .map_err(|e| DownloadError::Other(e.to_string()))?;
+        Ok((final_url, body))
+    }
+
+    /// Resolve a `/share/<id>` link to the canonical `/@user/post/<code>` URL.
+    /// Threads sends a 302 redirect only to crawler user agents.
+    async fn resolve_share_url(&self, url: &str) -> Option<String> {
+        let resp = self
+            .http
+            .get(url)
+            .header(reqwest::header::USER_AGENT, GOOGLEBOT_UA)
+            .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml")
+            .send()
+            .await
+            .ok()?;
+        let final_url = clean_threads_url(resp.url().as_str()).ok()?;
+        extract_shortcode(&final_url).map(|_| final_url)
     }
 
     async fn extract_native(
@@ -445,20 +464,43 @@ impl ThreadsExtractor {
         url: &ParsedUrl,
         workdir: &Path,
     ) -> Result<DownloadResult, DownloadError> {
-        let clean_url = clean_threads_url(&url.normalized)?;
-        let shortcode = extract_shortcode(&clean_url);
+        let mut clean_url = clean_threads_url(&url.normalized)?;
+        let mut shortcode = extract_shortcode(&clean_url);
 
         let mut parsed = match self.fetch_html(&clean_url, GOOGLEBOT_UA).await {
-            Ok(html) => parse_threads_html(&html, shortcode.as_deref()),
+            Ok((final_url, html)) => {
+                if shortcode.is_none() {
+                    if let Ok(resolved) = clean_threads_url(&final_url) {
+                        if let Some(code) = extract_shortcode(&resolved) {
+                            clean_url = resolved;
+                            shortcode = Some(code);
+                        }
+                    }
+                }
+                parse_threads_html(&html, shortcode.as_deref())
+            }
             Err(_) => ParsedThreads {
                 media: Vec::new(),
                 caption: None,
             },
         };
 
+        if shortcode.is_none() {
+            if let Some(resolved) = self.resolve_share_url(&clean_url).await {
+                shortcode = extract_shortcode(&resolved);
+                clean_url = resolved;
+            }
+        }
+
+        if parsed.media.is_empty() && shortcode.is_none() {
+            return Err(DownloadError::Other(format!(
+                "cannot resolve threads post url: {clean_url}"
+            )));
+        }
+
         if parsed.media.is_empty() {
             let embed_url = format!("{}/embed", clean_url.trim_end_matches('/'));
-            let html = self.fetch_html(&embed_url, CHROME_UA).await?;
+            let (_, html) = self.fetch_html(&embed_url, CHROME_UA).await?;
             parsed = parse_threads_html(&html, shortcode.as_deref());
         }
 
@@ -535,6 +577,23 @@ mod tests {
             extract_shortcode("https://threads.com/@amber_bhowmick/post/DgVwcamjwp2"),
             Some("DgVwcamjwp2".to_string())
         );
+    }
+
+    #[test]
+    fn share_url_has_no_shortcode_and_redirect_target_has_one() {
+        assert_eq!(
+            extract_shortcode("https://www.threads.com/share/_44FcCK3B"),
+            None
+        );
+        let resolved = clean_threads_url(
+            "https://www.threads.com/@sayhellotoamerica/post/Dgi9DPoAPqR?xmt=AQG0&slof=1",
+        )
+        .unwrap();
+        assert_eq!(
+            resolved,
+            "https://www.threads.com/@sayhellotoamerica/post/Dgi9DPoAPqR"
+        );
+        assert_eq!(extract_shortcode(&resolved), Some("Dgi9DPoAPqR".to_string()));
     }
 
     #[test]
