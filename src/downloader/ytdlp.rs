@@ -28,27 +28,6 @@ pub fn format_args(quality: Quality) -> (&'static str, &'static str) {
     }
 }
 
-fn cookies_for(url: &ParsedUrl, cookies_dir: &Path) -> Option<PathBuf> {
-    let name = match url.platform {
-        crate::url_parser::Platform::Instagram => "instagram.txt",
-        crate::url_parser::Platform::YouTube => "youtube.txt",
-        crate::url_parser::Platform::Vk | crate::url_parser::Platform::RuTube => "vk.txt",
-        crate::url_parser::Platform::Reddit => "reddit.txt",
-        crate::url_parser::Platform::LinkedIn => "linkedin.txt",
-        _ => return None,
-    };
-    let p = cookies_dir.join(name);
-    p.is_file().then_some(p)
-}
-
-/// Copy cookies into the writable per-download workdir so `yt-dlp` can save updated cookies.
-fn stage_cookies(url: &ParsedUrl, cookies_dir: &Path, workdir: &Path) -> Option<PathBuf> {
-    let src = cookies_for(url, cookies_dir)?;
-    let dst = workdir.join("cookies.txt");
-    std::fs::copy(&src, &dst).ok()?;
-    Some(dst)
-}
-
 fn format_nominal_height(f: &Value) -> Option<u64> {
     let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("");
     let ext = f.get("ext").and_then(|v| v.as_str()).unwrap_or("");
@@ -131,19 +110,16 @@ impl YtDlp {
             Some(max as u32)
         }
     }
-}
 
-#[async_trait::async_trait]
-impl MediaExtractor for YtDlp {
-    async fn extract(
+    async fn extract_once(
         &self,
         url: &ParsedUrl,
         quality: Quality,
         workdir: &Path,
+        cookies: Option<&Path>,
     ) -> Result<DownloadResult, DownloadError> {
-        let staged_cookies = stage_cookies(url, &self.cookies_dir, workdir);
         let meta = self
-            .dump_json(&url.normalized, url, staged_cookies.as_deref())
+            .dump_json(&url.normalized, url, cookies)
             .await
             .ok();
         if let Some(ref m) = meta {
@@ -182,7 +158,7 @@ impl MediaExtractor for YtDlp {
             .arg(&outtmpl)
             .arg("--write-thumbnail")
             .arg(&url.normalized);
-        self.apply_common(&mut cmd, url, staged_cookies.as_deref());
+        self.apply_common(&mut cmd, url, cookies);
 
         let out = run_tool(cmd, self.timeout, "yt-dlp").await?;
         let combined = format!(
@@ -294,6 +270,28 @@ impl MediaExtractor for YtDlp {
             })],
             caption,
         })
+    }
+}
+
+#[async_trait::async_trait]
+impl MediaExtractor for YtDlp {
+    async fn extract(
+        &self,
+        url: &ParsedUrl,
+        quality: Quality,
+        workdir: &Path,
+    ) -> Result<DownloadResult, DownloadError> {
+        super::extract_no_cookies_then_with_cookies(
+            url,
+            &self.cookies_dir,
+            workdir,
+            "yt-dlp",
+            |dir, cookies| async move {
+                self.extract_once(url, quality, &dir, cookies.as_deref())
+                    .await
+            },
+        )
+        .await
     }
 }
 

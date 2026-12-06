@@ -148,13 +148,142 @@ pub(crate) async fn run_tool(
     }
 }
 
-fn is_retryable(err: &DownloadError) -> bool {
+pub(crate) fn is_retryable(err: &DownloadError) -> bool {
     !matches!(
         err,
         DownloadError::LimitExceeded(_)
             | DownloadError::DurationExceeded { .. }
             | DownloadError::Timeout
     )
+}
+
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+fn is_valid_netscape_cookies(path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let bytes = bytes.strip_prefix(UTF8_BOM).unwrap_or(&bytes);
+    if bytes.is_empty() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if trimmed.to_ascii_lowercase().contains("http cookie file") {
+                return true;
+            }
+            if trimmed.starts_with("#HttpOnly_") && line.split('\t').count() == 7 {
+                return true;
+            }
+            continue;
+        }
+        if line.split('\t').count() == 7 {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn cookies_for(url: &ParsedUrl, cookies_dir: &Path) -> Option<PathBuf> {
+    let name = match url.platform {
+        Platform::Instagram => "instagram.txt",
+        Platform::YouTube => "youtube.txt",
+        Platform::Vk | Platform::RuTube => "vk.txt",
+        Platform::Reddit => "reddit.txt",
+        Platform::LinkedIn => "linkedin.txt",
+        _ => return None,
+    };
+    let p = cookies_dir.join(name);
+    if !p.is_file() {
+        return None;
+    }
+    if !is_valid_netscape_cookies(&p) {
+        tracing::warn!(path = %p.display(), "ignoring invalid Netscape cookies file");
+        return None;
+    }
+    Some(p)
+}
+
+/// Copy cookies into the writable per-download workdir, stripping any UTF-8 BOM.
+pub(crate) fn stage_cookies(url: &ParsedUrl, cookies_dir: &Path, workdir: &Path) -> Option<PathBuf> {
+    let src = cookies_for(url, cookies_dir)?;
+    let bytes = std::fs::read(&src).ok()?;
+    let data = bytes.strip_prefix(UTF8_BOM).unwrap_or(&bytes);
+    let dst = workdir.join("cookies.txt");
+    std::fs::write(&dst, data).ok()?;
+    Some(dst)
+}
+
+pub(crate) async fn extract_no_cookies_then_with_cookies<F, Fut>(
+    url: &ParsedUrl,
+    cookies_dir: &Path,
+    workdir: &Path,
+    tool: &str,
+    mut run: F,
+) -> Result<DownloadResult, DownloadError>
+where
+    F: FnMut(PathBuf, Option<PathBuf>) -> Fut,
+    Fut: std::future::Future<Output = Result<DownloadResult, DownloadError>>,
+{
+    let no_cookies_dir = workdir.join("no-cookies");
+    std::fs::create_dir_all(&no_cookies_dir)?;
+    let first = run(no_cookies_dir, None).await;
+    match &first {
+        Ok(res) if !res.items.is_empty() => return first,
+        Err(e) if !is_retryable(e) => return first,
+        _ => {}
+    }
+
+    if cookies_for(url, cookies_dir).is_none() {
+        return match first {
+            Ok(_) => Err(DownloadError::Empty),
+            Err(e) => Err(e),
+        };
+    }
+
+    let with_cookies_dir = workdir.join("with-cookies");
+    std::fs::create_dir_all(&with_cookies_dir)?;
+    let Some(staged) = stage_cookies(url, cookies_dir, &with_cookies_dir) else {
+        return match first {
+            Ok(_) => Err(DownloadError::Empty),
+            Err(e) => Err(e),
+        };
+    };
+
+    tracing::info!(tool, platform = ?url.platform, "retrying extraction with cookies");
+    match run(with_cookies_dir, Some(staged)).await {
+        Ok(res) if !res.items.is_empty() => Ok(res),
+        Ok(_) => match first {
+            Err(e) => Err(e),
+            Ok(_) => Err(DownloadError::Empty),
+        },
+        Err(with_cookies_err) => {
+            tracing::warn!(
+                tool,
+                primary = ?first.as_ref().err(),
+                with_cookies = %with_cookies_err,
+                "extraction failed both without and with cookies"
+            );
+            if matches!(
+                with_cookies_err,
+                DownloadError::DurationExceeded { .. } | DownloadError::LimitExceeded(_)
+            ) {
+                return Err(with_cookies_err);
+            }
+            if matches!(with_cookies_err, DownloadError::Empty) {
+                if let Err(primary_err) = first {
+                    return Err(primary_err);
+                }
+            }
+            Err(with_cookies_err)
+        }
+    }
 }
 
 /// Run `primary`; on empty/retryable failure try `fallback`, preserving the primary error.
@@ -510,4 +639,194 @@ pub fn hd_button_label(max_height: Option<u32>) -> Option<String> {
         "🎬 Best"
     };
     Some(label.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::tempdir;
+
+    fn instagram_url() -> ParsedUrl {
+        ParsedUrl {
+            original: "https://www.instagram.com/reels/DUhr9KpkUhO/".into(),
+            normalized: "https://www.instagram.com/reels/DUhr9KpkUhO/".into(),
+            platform: Platform::Instagram,
+        }
+    }
+
+    fn dummy_result(dir: &Path) -> DownloadResult {
+        DownloadResult {
+            items: vec![MediaItem::Photo(PhotoMeta {
+                path: dir.join("001.jpg"),
+            })],
+            caption: None,
+        }
+    }
+
+    #[test]
+    fn netscape_cookie_validation_and_bom_stripping() {
+        let dir = tempdir().unwrap();
+        let cookies_dir = dir.path().join("cookies");
+        let workdir = dir.path().join("work");
+        std::fs::create_dir_all(&cookies_dir).unwrap();
+        std::fs::create_dir_all(&workdir).unwrap();
+        let url = instagram_url();
+        let cookie_file = cookies_dir.join("instagram.txt");
+
+        std::fs::write(&cookie_file, "# Netscape HTTP Cookie File\n").unwrap();
+        assert!(cookies_for(&url, &cookies_dir).is_some());
+
+        let mut bom_content = UTF8_BOM.to_vec();
+        bom_content.extend_from_slice(b"# HTTP Cookie File\n.instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tabc\n");
+        std::fs::write(&cookie_file, &bom_content).unwrap();
+        let staged = stage_cookies(&url, &cookies_dir, &workdir).unwrap();
+        let staged_bytes = std::fs::read(&staged).unwrap();
+        assert!(!staged_bytes.starts_with(UTF8_BOM));
+        assert!(staged_bytes.starts_with(b"# HTTP Cookie File"));
+
+        std::fs::write(
+            &cookie_file,
+            "#HttpOnly_.instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tabc\n",
+        )
+        .unwrap();
+        assert!(cookies_for(&url, &cookies_dir).is_some());
+
+        std::fs::write(&cookie_file, "").unwrap();
+        assert!(cookies_for(&url, &cookies_dir).is_none());
+
+        std::fs::write(&cookie_file, r#"[{"name":"sessionid","value":"abc"}]"#).unwrap();
+        assert!(cookies_for(&url, &cookies_dir).is_none());
+
+        std::fs::write(&cookie_file, "just some random text\n").unwrap();
+        assert!(cookies_for(&url, &cookies_dir).is_none());
+    }
+
+    #[tokio::test]
+    async fn succeeds_without_cookies_without_retrying() {
+        let dir = tempdir().unwrap();
+        let cookies_dir = dir.path().join("cookies");
+        let workdir = dir.path().join("work");
+        std::fs::create_dir_all(&cookies_dir).unwrap();
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::write(
+            cookies_dir.join("instagram.txt"),
+            "# Netscape HTTP Cookie File\n",
+        )
+        .unwrap();
+
+        let calls = AtomicUsize::new(0);
+        let res = extract_no_cookies_then_with_cookies(
+            &instagram_url(),
+            &cookies_dir,
+            &workdir,
+            "yt-dlp",
+            |attempt_dir, cookies| {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(n, 0);
+                    assert!(cookies.is_none());
+                    Ok(dummy_result(&attempt_dir))
+                }
+            },
+        )
+        .await;
+
+        assert!(res.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn retries_with_cookies_after_retryable_failure() {
+        let dir = tempdir().unwrap();
+        let cookies_dir = dir.path().join("cookies");
+        let workdir = dir.path().join("work");
+        std::fs::create_dir_all(&cookies_dir).unwrap();
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::write(
+            cookies_dir.join("instagram.txt"),
+            "# Netscape HTTP Cookie File\n.instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tabc\n",
+        )
+        .unwrap();
+
+        let calls = AtomicUsize::new(0);
+        let res = extract_no_cookies_then_with_cookies(
+            &instagram_url(),
+            &cookies_dir,
+            &workdir,
+            "yt-dlp",
+            |attempt_dir, cookies| {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        assert!(cookies.is_none());
+                        Err(DownloadError::Tool("login required".into()))
+                    } else {
+                        assert!(cookies.as_deref().is_some_and(|p| p.is_file()));
+                        Ok(dummy_result(&attempt_dir))
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert!(res.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_non_retryable_error() {
+        let dir = tempdir().unwrap();
+        let cookies_dir = dir.path().join("cookies");
+        let workdir = dir.path().join("work");
+        std::fs::create_dir_all(&cookies_dir).unwrap();
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::write(
+            cookies_dir.join("instagram.txt"),
+            "# Netscape HTTP Cookie File\n",
+        )
+        .unwrap();
+
+        let calls = AtomicUsize::new(0);
+        let res = extract_no_cookies_then_with_cookies(
+            &instagram_url(),
+            &cookies_dir,
+            &workdir,
+            "yt-dlp",
+            |_, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Err(DownloadError::Timeout) }
+            },
+        )
+        .await;
+
+        assert!(matches!(res, Err(DownloadError::Timeout)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_when_cookies_missing_or_invalid() {
+        let dir = tempdir().unwrap();
+        let cookies_dir = dir.path().join("cookies");
+        let workdir = dir.path().join("work");
+        std::fs::create_dir_all(&cookies_dir).unwrap();
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::write(cookies_dir.join("instagram.txt"), "not netscape").unwrap();
+
+        let calls = AtomicUsize::new(0);
+        let res = extract_no_cookies_then_with_cookies(
+            &instagram_url(),
+            &cookies_dir,
+            &workdir,
+            "yt-dlp",
+            |_, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Err(DownloadError::Tool("rate limit".into())) }
+            },
+        )
+        .await;
+
+        assert!(matches!(res, Err(DownloadError::Tool(_))));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 }
