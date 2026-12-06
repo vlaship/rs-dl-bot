@@ -82,6 +82,71 @@ pub enum DownloadError {
     Other(String),
 }
 
+/// Max stderr bytes to log when a tool hits the timeout.
+const STDERR_TAIL_BYTES: usize = 2000;
+
+/// Run `cmd` with a time limit. On timeout, kill the process and log its stderr tail.
+pub(crate) async fn run_tool(
+    mut cmd: tokio::process::Command,
+    limit: Duration,
+    tool: &str,
+) -> Result<std::process::Output, DownloadError> {
+    use tokio::io::AsyncReadExt;
+
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| DownloadError::Tool(e.to_string()))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    match tokio::time::timeout(limit, child.wait()).await {
+        Ok(status) => {
+            let status = status.map_err(|e| DownloadError::Tool(e.to_string()))?;
+            let stdout = out_task.await.unwrap_or_default();
+            let stderr = err_task.await.unwrap_or_default();
+            Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            out_task.abort();
+            // Child processes (e.g. ffmpeg) can keep the pipe open; do not wait long.
+            let stderr = tokio::time::timeout(Duration::from_secs(5), err_task)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+            let start = stderr.len().saturating_sub(STDERR_TAIL_BYTES);
+            let tail = String::from_utf8_lossy(&stderr[start..]);
+            tracing::warn!(
+                tool,
+                timeout_secs = limit.as_secs(),
+                stderr = %tail.trim(),
+                "tool timed out"
+            );
+            Err(DownloadError::Timeout)
+        }
+    }
+}
+
 fn is_retryable(err: &DownloadError) -> bool {
     !matches!(
         err,

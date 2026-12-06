@@ -1,14 +1,12 @@
 //! yt-dlp wrapper: 720p H.264 default and best-quality upgrade.
 
 use super::ffmpeg;
-use super::{DownloadError, DownloadResult, MediaExtractor, MediaItem, Quality, VideoMeta};
+use super::{DownloadError, DownloadResult, MediaExtractor, MediaItem, Quality, VideoMeta, run_tool};
 use crate::url_parser::{ParsedUrl, Platform};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
-use tokio::time::timeout;
 
 pub struct YtDlp {
     pub bin: PathBuf,
@@ -97,16 +95,10 @@ impl YtDlp {
             .arg("--no-warnings")
             .arg("--dump-json")
             .arg("--skip-download")
-            .arg(media_url)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .arg(media_url);
         self.apply_common(&mut cmd, url, cookies);
 
-        let out = timeout(self.timeout, cmd.output())
-            .await
-            .map_err(|_| DownloadError::Timeout)?
-            .map_err(|e| DownloadError::Tool(e.to_string()))?;
+        let out = run_tool(cmd, self.timeout, "yt-dlp --dump-json").await?;
         if !out.status.success() {
             return Err(DownloadError::Tool(
                 String::from_utf8_lossy(&out.stderr).into(),
@@ -189,16 +181,10 @@ impl MediaExtractor for YtDlp {
             .arg("-o")
             .arg(&outtmpl)
             .arg("--write-thumbnail")
-            .arg(&url.normalized)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .arg(&url.normalized);
         self.apply_common(&mut cmd, url, staged_cookies.as_deref());
 
-        let out = timeout(self.timeout, cmd.output())
-            .await
-            .map_err(|_| DownloadError::Timeout)?
-            .map_err(|e| DownloadError::Tool(e.to_string()))?;
+        let out = run_tool(cmd, self.timeout, "yt-dlp").await?;
         let combined = format!(
             "{}\n{}",
             String::from_utf8_lossy(&out.stdout),
