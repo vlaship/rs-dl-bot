@@ -93,7 +93,8 @@ pub(crate) async fn run_tool(
 ) -> Result<std::process::Output, DownloadError> {
     use tokio::io::AsyncReadExt;
 
-    cmd.stdout(std::process::Stdio::piped())
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| DownloadError::Tool(e.to_string()))?;
