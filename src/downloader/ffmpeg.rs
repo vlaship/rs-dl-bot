@@ -135,15 +135,32 @@ fn is_aac(acodec: &str) -> bool {
     c.contains("aac") || c.contains("mp4a")
 }
 
+fn scale_filter(width: u32, height: u32, max_short_side: Option<u32>) -> Option<String> {
+    let max = max_short_side?;
+    if width == 0 || height == 0 || width.min(height) <= max {
+        return None;
+    }
+    if width <= height {
+        Some(format!("scale={max}:-2"))
+    } else {
+        Some(format!("scale=-2:{max}"))
+    }
+}
+
 /// Remux with faststart; transcode non-H.264/HEVC video and/or non-AAC audio for iOS Telegram.
 pub async fn finalize_video(
     ffmpeg: &Path,
     ffprobe: &Path,
     file: &Path,
+    max_short_side: Option<u32>,
+    timeout: Duration,
 ) -> Result<(PathBuf, ProbeInfo), DownloadError> {
     let probed = probe(ffprobe, file).await?;
     let video_xcode = needs_video_transcode(&probed.vcodec);
     let audio_xcode = !is_aac(&probed.acodec);
+    let vf = video_xcode
+        .then(|| scale_filter(probed.width, probed.height, max_short_side))
+        .flatten();
 
     let out = if video_xcode {
         file.with_extension("h264.mp4")
@@ -161,28 +178,32 @@ pub async fn finalize_video(
         duration = probed.duration,
         video_xcode,
         audio_xcode,
+        scale = vf.as_deref().unwrap_or("none"),
         "finalizing video"
     );
 
     let mut cmd = Command::new(ffmpeg);
     cmd.arg("-nostdin").arg("-y").arg("-i").arg(file);
     if video_xcode {
+        if let Some(ref vf) = vf {
+            cmd.args(["-vf", vf]);
+        }
         cmd.args([
             "-c:v",
             "libx264",
             "-preset",
-            "veryfast",
+            "ultrafast",
             "-crf",
             "23",
             "-pix_fmt",
             "yuv420p",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-movflags",
-            "+faststart",
         ]);
+        if audio_xcode {
+            cmd.args(["-c:a", "aac", "-b:a", "128k"]);
+        } else {
+            cmd.args(["-c:a", "copy"]);
+        }
+        cmd.args(["-movflags", "+faststart"]);
     } else if audio_xcode {
         cmd.args([
             "-c:v",
@@ -199,7 +220,7 @@ pub async fn finalize_video(
     }
     cmd.arg(&out);
 
-    let res = run_tool(cmd, TOOL_TIMEOUT, "ffmpeg").await?;
+    let res = run_tool(cmd, timeout, "ffmpeg").await?;
 
     if res.status.success() && out.is_file() {
         let _ = std::fs::remove_file(file);
@@ -256,5 +277,19 @@ mod tests {
         let p = parse_probe(&v).unwrap();
         assert_eq!(p.width, 720);
         assert_eq!(p.height, 1280);
+    }
+
+    #[test]
+    fn scale_filter_respects_orientation_and_limit() {
+        assert_eq!(
+            scale_filter(1080, 1920, Some(720)).as_deref(),
+            Some("scale=720:-2")
+        );
+        assert_eq!(
+            scale_filter(1920, 1080, Some(720)).as_deref(),
+            Some("scale=-2:720")
+        );
+        assert_eq!(scale_filter(720, 1280, Some(720)), None);
+        assert_eq!(scale_filter(1080, 1920, None), None);
     }
 }

@@ -237,7 +237,15 @@ impl MediaExtractor for YtDlp {
             )));
         }
 
-        let (path, probed) = ffmpeg::finalize_video(&self.ffmpeg, &self.ffprobe, &path).await?;
+        let max_short_side = (quality == Quality::P720).then_some(720);
+        let (path, probed) = ffmpeg::finalize_video(
+            &self.ffmpeg,
+            &self.ffprobe,
+            &path,
+            max_short_side,
+            self.timeout,
+        )
+        .await?;
         if let Some(max_dur) = self.max_duration {
             if probed.duration > max_dur.as_secs_f64() && probed.duration > 0.0 {
                 let _ = std::fs::remove_file(&path);

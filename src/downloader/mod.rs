@@ -136,7 +136,7 @@ pub(crate) async fn run_tool(
                 .and_then(|r| r.ok())
                 .unwrap_or_default();
             let start = stderr.len().saturating_sub(STDERR_TAIL_BYTES);
-            let tail = String::from_utf8_lossy(&stderr[start..]);
+            let tail = String::from_utf8_lossy(&stderr[start..]).replace('\r', " ");
             tracing::warn!(
                 tool,
                 timeout_secs = limit.as_secs(),
@@ -415,7 +415,8 @@ impl Orchestrator {
             }
         }?;
 
-        let items = postprocess_videos(&self.cfg, result.items, ignore_duration_limit).await?;
+        let items =
+            postprocess_videos(&self.cfg, result.items, quality, ignore_duration_limit).await?;
         if items.is_empty() {
             Err(DownloadError::Empty)
         } else {
@@ -430,16 +431,23 @@ impl Orchestrator {
 async fn postprocess_videos(
     cfg: &Config,
     items: Vec<MediaItem>,
+    quality: Quality,
     ignore_duration_limit: bool,
 ) -> Result<Vec<MediaItem>, DownloadError> {
+    let max_short_side = (quality == Quality::P720).then_some(720);
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         match item {
             MediaItem::Video(mut v) => {
                 if !v.finalized {
-                    let (path, probed) =
-                        ffmpeg::finalize_video(&cfg.ffmpeg_path, &cfg.ffprobe_path, &v.path)
-                            .await?;
+                    let (path, probed) = ffmpeg::finalize_video(
+                        &cfg.ffmpeg_path,
+                        &cfg.ffprobe_path,
+                        &v.path,
+                        max_short_side,
+                        cfg.download_timeout,
+                    )
+                    .await?;
                     v.path = path;
                     if probed.width > 0 {
                         v.width = probed.width;
