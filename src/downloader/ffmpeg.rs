@@ -1,12 +1,10 @@
 //! ffprobe / ffmpeg helpers for dimensions, codec, and faststart.
 
-use super::DownloadError;
+use super::{DownloadError, run_tool};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
-use tokio::time::timeout;
 
 const TOOL_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -23,21 +21,15 @@ pub async fn probe(ffprobe: &Path, file: &Path) -> Result<ProbeInfo, DownloadErr
     let mut cmd = Command::new(ffprobe);
     cmd.args([
         "-v",
-        "quiet",
+        "error",
         "-print_format",
         "json",
         "-show_streams",
         "-show_format",
     ])
-    .arg(file)
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    .arg(file);
 
-    let out = timeout(TOOL_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| DownloadError::Timeout)?
-        .map_err(|e| DownloadError::Tool(e.to_string()))?;
+    let out = run_tool(cmd, TOOL_TIMEOUT, "ffprobe").await?;
     if !out.status.success() {
         return Err(DownloadError::Tool(
             String::from_utf8_lossy(&out.stderr).into(),
@@ -161,8 +153,19 @@ pub async fn finalize_video(
         file.with_extension("faststart.mp4")
     };
 
+    tracing::info!(
+        vcodec = %probed.vcodec,
+        acodec = %probed.acodec,
+        width = probed.width,
+        height = probed.height,
+        duration = probed.duration,
+        video_xcode,
+        audio_xcode,
+        "finalizing video"
+    );
+
     let mut cmd = Command::new(ffmpeg);
-    cmd.arg("-y").arg("-i").arg(file).kill_on_drop(true);
+    cmd.arg("-nostdin").arg("-y").arg("-i").arg(file);
     if video_xcode {
         cmd.args([
             "-c:v",
@@ -194,21 +197,20 @@ pub async fn finalize_video(
     } else {
         cmd.args(["-c", "copy", "-movflags", "+faststart"]);
     }
-    // Never pipe stderr without draining it — ffmpeg will deadlock the OS pipe.
-    cmd.arg(&out)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.arg(&out);
 
-    let status = timeout(TOOL_TIMEOUT, cmd.status())
-        .await
-        .map_err(|_| DownloadError::Timeout)?
-        .map_err(|e| DownloadError::Tool(e.to_string()))?;
+    let res = run_tool(cmd, TOOL_TIMEOUT, "ffmpeg").await?;
 
-    if status.success() && out.is_file() {
+    if res.status.success() && out.is_file() {
         let _ = std::fs::remove_file(file);
         let probed2 = probe(ffprobe, &out).await.unwrap_or(probed);
         Ok((out, probed2))
     } else {
+        tracing::warn!(
+            status = ?res.status,
+            stderr = %String::from_utf8_lossy(&res.stderr).trim(),
+            "ffmpeg failed; keeping original file"
+        );
         Ok((file.to_path_buf(), probed))
     }
 }
