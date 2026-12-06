@@ -1,13 +1,18 @@
 //! gallery-dl wrapper for photo posts and mixed carousels.
 
-use super::{AudioMeta, DownloadError, DownloadResult, MediaExtractor, MediaItem, PhotoMeta, Quality, VideoMeta};
+use super::{
+    AudioMeta, DownloadError, DownloadResult, MediaExtractor, MediaItem, PhotoMeta, Quality,
+    VideoMeta, run_tool,
+};
 use crate::url_parser::{ParsedUrl, Platform};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
-use tokio::time::timeout;
 use walkdir::WalkDir;
+
+const GDL_RETRIES: &str = "1";
+const GDL_HTTP_TIMEOUT_SECS: &str = "30";
+const GDL_SLEEP_429_SECS: u32 = 10;
 
 pub struct GalleryDl {
     pub bin: PathBuf,
@@ -43,10 +48,14 @@ impl MediaExtractor for GalleryDl {
             .arg("--filename")
             .arg("{num:03}.{extension}")
             .arg("--write-metadata")
-            .arg(&url.normalized)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            // Fail fast on rate limits; defaults (4 retries, 60 s per 429) exceed the bot timeout.
+            .arg("--retries")
+            .arg(GDL_RETRIES)
+            .arg("--http-timeout")
+            .arg(GDL_HTTP_TIMEOUT_SECS)
+            .arg("-o")
+            .arg(format!("sleep-429={GDL_SLEEP_429_SECS}"))
+            .arg(&url.normalized);
         if let Some(proxy) = &self.proxy {
             cmd.arg("--proxy").arg(proxy);
         }
@@ -57,10 +66,7 @@ impl MediaExtractor for GalleryDl {
             cmd.arg("-o").arg("user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
         }
 
-        let out = timeout(self.timeout, cmd.output())
-            .await
-            .map_err(|_| DownloadError::Timeout)?
-            .map_err(|e| DownloadError::Tool(e.to_string()))?;
+        let out = run_tool(cmd, self.timeout, "gallery-dl").await?;
         if !out.status.success() {
             return Err(DownloadError::Tool(
                 String::from_utf8_lossy(&out.stderr).into(),
