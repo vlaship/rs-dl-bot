@@ -21,25 +21,12 @@ pub struct GalleryDl {
     pub timeout: Duration,
 }
 
-fn cookies_for(url: &ParsedUrl, cookies_dir: &Path) -> Option<PathBuf> {
-    let name = match url.platform {
-        Platform::Instagram => "instagram.txt",
-        Platform::Vk => "vk.txt",
-        Platform::Reddit => "reddit.txt",
-        Platform::LinkedIn => "linkedin.txt",
-        _ => return None,
-    };
-    let p = cookies_dir.join(name);
-    p.is_file().then_some(p)
-}
-
-#[async_trait::async_trait]
-impl MediaExtractor for GalleryDl {
-    async fn extract(
+impl GalleryDl {
+    async fn extract_once(
         &self,
         url: &ParsedUrl,
-        _quality: Quality,
         workdir: &Path,
+        cookies: Option<&Path>,
     ) -> Result<DownloadResult, DownloadError> {
         let mut cmd = Command::new(&self.bin);
         // Flatten into workdir (no site/user subdirs).
@@ -59,7 +46,7 @@ impl MediaExtractor for GalleryDl {
         if let Some(proxy) = &self.proxy {
             cmd.arg("--proxy").arg(proxy);
         }
-        if let Some(c) = cookies_for(url, &self.cookies_dir) {
+        if let Some(c) = cookies {
             cmd.arg("--cookies").arg(c);
         }
         if matches!(url.platform, Platform::Reddit) {
@@ -76,6 +63,27 @@ impl MediaExtractor for GalleryDl {
         let items = collect_media(workdir)?;
         let caption = extract_caption(workdir);
         Ok(DownloadResult { items, caption })
+    }
+}
+
+#[async_trait::async_trait]
+impl MediaExtractor for GalleryDl {
+    async fn extract(
+        &self,
+        url: &ParsedUrl,
+        _quality: Quality,
+        workdir: &Path,
+    ) -> Result<DownloadResult, DownloadError> {
+        super::extract_no_cookies_then_with_cookies(
+            url,
+            &self.cookies_dir,
+            workdir,
+            "gallery-dl",
+            |dir, cookies| async move {
+                self.extract_once(url, &dir, cookies.as_deref()).await
+            },
+        )
+        .await
     }
 }
 
